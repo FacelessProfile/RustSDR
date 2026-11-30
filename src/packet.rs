@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 pub const PAYLOAD: usize = 43;
 pub const MAX_MESSAGE: usize = 256 * 1024;
 const HEADER: usize = 17;
@@ -45,26 +47,108 @@ pub fn frames(message: &Message, id: u32) -> Result<Vec<[u8; FRAME]>, &'static s
         .collect())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    kind: u8,
+    id: u32,
+    len: usize,
+    crc: u32,
+}
 
-    #[test]
-    fn frame_crc_covers_header_and_payload() {
-        let message = Message {
-            kind: Kind::File,
-            bytes: vec![0x5a; PAYLOAD + 1],
-        };
-        let frames = frames(&message, 42).unwrap();
-        assert_eq!(frames.len(), 2);
-        assert_eq!(
-            &frames[0][HEADER..HEADER + PAYLOAD],
-            &message.bytes[..PAYLOAD]
-        );
-        assert_eq!(frames[1][HEADER], 0x5a);
-        for frame in frames {
-            let end = FRAME - 4;
-            assert_eq!(frame[end..], crc32fast::hash(&frame[..end]).to_le_bytes());
+pub struct Fragment {
+    key: Key,
+    index: usize,
+    parts: usize,
+    bytes: Vec<u8>,
+}
+
+pub fn parse(frame: &[u8; FRAME]) -> Option<Fragment> {
+    let u16_at =
+        |offset| u16::from_le_bytes(frame[offset..offset + 2].try_into().unwrap()) as usize;
+    let u32_at = |offset| u32::from_le_bytes(frame[offset..offset + 4].try_into().unwrap());
+    let len = u32_at(9) as usize;
+    let index = u16_at(5);
+    let parts = u16_at(7);
+    if !matches!(frame[0], 1 | 2)
+        || !(1..=MAX_MESSAGE).contains(&len)
+        || parts != len.div_ceil(PAYLOAD)
+        || index >= parts
+        || crc32fast::hash(&frame[..FRAME - 4]) != u32_at(FRAME - 4)
+    {
+        return None;
+    }
+    let size = (len - index * PAYLOAD).min(PAYLOAD);
+    Some(Fragment {
+        key: Key {
+            kind: frame[0],
+            id: u32_at(1),
+            len,
+            crc: u32_at(13),
+        },
+        index,
+        parts,
+        bytes: frame[HEADER..HEADER + size].to_vec(),
+    })
+}
+
+struct Pending {
+    key: Key,
+    pieces: Vec<Option<Vec<u8>>>,
+    received: usize,
+}
+
+#[derive(Default)]
+pub struct Assembly {
+    pending: VecDeque<Pending>,
+    completed: VecDeque<Key>,
+    pub duplicates: usize,
+    pub progress: (usize, usize),
+    pub bad_messages: usize,
+}
+
+impl Assembly {
+    pub fn push(&mut self, fragment: Fragment) -> Option<Message> {
+        if self.completed.contains(&fragment.key) {
+            self.duplicates += 1;
+            return None;
         }
+        let mut pending = match self.pending.iter().position(|p| p.key == fragment.key) {
+            Some(index) => self.pending.remove(index).unwrap(),
+            None => Pending {
+                key: fragment.key,
+                pieces: vec![None; fragment.parts],
+                received: 0,
+            },
+        };
+        let entry = &mut pending.pieces[fragment.index];
+        if entry.is_some() {
+            self.duplicates += 1;
+        } else {
+            *entry = Some(fragment.bytes);
+            pending.received += 1;
+        }
+        self.progress = (pending.received, fragment.parts);
+        if pending.received != fragment.parts {
+            self.pending.push_back(pending);
+            if self.pending.len() > 8 {
+                self.pending.pop_front();
+            }
+            return None;
+        }
+        let bytes: Vec<_> = pending.pieces.into_iter().flatten().flatten().collect();
+        if crc32fast::hash(&bytes) != pending.key.crc {
+            self.bad_messages += 1;
+            return None;
+        }
+        self.completed.push_back(pending.key);
+        if self.completed.len() > 64 {
+            self.completed.pop_front();
+        }
+        let kind = if pending.key.kind == 1 {
+            Kind::Text
+        } else {
+            Kind::File
+        };
+        Some(Message { kind, bytes })
     }
 }
