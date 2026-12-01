@@ -39,3 +39,24 @@ fn packet_loss_duplicate_corruption_and_recovery() {
     }
     assert_eq!(assembly.bad_messages, 1);
 }
+
+#[test]
+fn fsk_round_trip() {
+    use rust_sdr_lab::modem::{Receiver, modulate};
+
+    let message = Message {
+        kind: Kind::Text,
+        bytes: b"FSK test".to_vec(),
+    };
+    let frame = packet::frames(&message, 1).unwrap()[0];
+    let mut receiver = Receiver::new(true);
+    let mut assembly = Assembly::default();
+    for chunk in modulate(&frame).chunks(317) {
+        for fragment in receiver.push(chunk) {
+            if let Some(received) = assembly.push(fragment) {
+                assert_eq!(received.bytes, message.bytes);
+            }
+        }
+    }
+    assert_eq!(receiver.crc_ok, 1);
+}
