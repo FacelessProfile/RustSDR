@@ -9,26 +9,56 @@ const TRAIN: [u8; 12] = [
     0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0xd3, 0x91, 0x67, 0xb2,
 ];
 const BITS: usize = TRAIN.len() * 8;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Fsk,
+    Ook,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fsk => "2-FSK",
+            Self::Ook => "OOK",
+        }
+    }
+
+    pub fn rate(self) -> u32 {
+        RADIO_RATE
+    }
+
+    pub fn burst_samples(self) -> usize {
+        (BITS + FRAME * 8 + 16) * SPS
+    }
+}
+
 fn bit(bytes: &[u8], index: usize) -> u8 {
     (bytes[index / 8] >> (7 - index % 8)) & 1
 }
 
-pub fn modulate(frame: &[u8; FRAME]) -> Vec<Complex32> {
-    let samples = (BITS + FRAME * 8 + 16) * SPS;
-    let mut output = Vec::with_capacity(samples);
+pub fn modulate(mode: Mode, frame: &[u8; FRAME]) -> Vec<Complex32> {
+    let rate = mode.rate();
+    let mut output = Vec::with_capacity(mode.burst_samples());
     output.resize(8 * SPS, Complex32::default());
     let mut phase = 0.0_f32;
     for data in [TRAIN.as_slice(), frame] {
         for index in 0..data.len() * 8 {
             let high = bit(data, index) == 1;
-            let frequency = if high { DEV } else { -DEV };
+            let frequency = if mode == Mode::Ook {
+                0.
+            } else if high {
+                DEV
+            } else {
+                -DEV
+            };
+            let amplitude = f32::from(mode != Mode::Ook || high);
             for _ in 0..SPS {
-                phase = (phase + TAU * frequency / RADIO_RATE as f32).rem_euclid(TAU);
-                output.push(Complex32::from_polar(1., phase));
+                phase = (phase + TAU * frequency / rate as f32).rem_euclid(TAU);
+                output.push(Complex32::from_polar(amplitude, phase));
             }
         }
     }
-    output.resize(samples, Complex32::default());
+    output.resize(mode.burst_samples(), Complex32::default());
     output
 }
 
@@ -41,6 +71,7 @@ pub struct Diagnostics {
 }
 
 pub struct Receiver {
+    mode: Mode,
     compensate: bool,
     iq: Vec<Complex32>,
     sums: Vec<f64>,
@@ -53,8 +84,9 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn new(compensate: bool) -> Self {
+    pub fn new(mode: Mode, compensate: bool) -> Self {
         Self {
+            mode,
             compensate,
             iq: Vec::new(),
             sums: vec![0.],
@@ -80,20 +112,24 @@ impl Receiver {
         self.iq.extend_from_slice(samples);
         let mut sum = *self.sums.last().unwrap();
         for &sample in samples {
-            // The 7-tap binomial filter smooths IQ before phase differencing
-            // Preamble timing is measured after the filter's 3-sample delay
-            self.fsk_filter.rotate_left(1);
-            self.fsk_filter[6] = sample;
-            let filtered = self
-                .fsk_filter
-                .iter()
-                .zip([1., 6., 15., 20., 15., 6., 1.])
-                .map(|(&sample, weight)| sample * weight)
-                .sum::<Complex32>()
-                / 64.;
-            let difference = (filtered * self.previous.conj()).arg();
-            self.previous = filtered;
-            let value = difference * RADIO_RATE as f32 / TAU;
+            let value = if self.mode == Mode::Ook {
+                sample.norm_sqr()
+            } else {
+                // The 7-tap binomial filter smooths IQ before phase differencing
+                // Preamble timing is measured after the filter's 3-sample delay
+                self.fsk_filter.rotate_left(1);
+                self.fsk_filter[6] = sample;
+                let filtered = self
+                    .fsk_filter
+                    .iter()
+                    .zip([1., 6., 15., 20., 15., 6., 1.])
+                    .map(|(&sample, weight)| sample * weight)
+                    .sum::<Complex32>()
+                    / 64.;
+                let difference = (filtered * self.previous.conj()).arg();
+                self.previous = filtered;
+                difference * RADIO_RATE as f32 / TAU
+            };
             sum += f64::from(value);
             self.sums.push(sum);
         }
@@ -172,18 +208,34 @@ impl Receiver {
             }
         }
         let (_, low, high) = best;
-        if !(DEV..3. * DEV).contains(&(high - low)) {
+        if self.mode == Mode::Fsk && !(DEV..3. * DEV).contains(&(high - low)) {
             return None;
         }
         let center = (low + high) / 2.;
-        let cutoff = if !self.compensate { 0. } else { center };
+        let cutoff = if self.mode == Mode::Fsk && !self.compensate {
+            0.
+        } else {
+            center
+        };
         for i in 0..FRAME * 8 {
             let level = self.level(start + (BITS + i) * SPS + 7, SPS - 14);
             frame[i / 8] |= u8::from(level > cutoff) << (7 - i % 8);
         }
         let iq = self.iq[start..start + 32 * SPS].to_vec();
+        let cfo = if self.mode == Mode::Fsk {
+            center
+        } else {
+            let mut sum = Complex32::default();
+            for i in (0..BITS).filter(|&i| bit(&TRAIN, i) == 1) {
+                let base = start + i * SPS;
+                for n in base + 7..base + SPS - 7 {
+                    sum += self.iq[n] * self.iq[n - 1].conj();
+                }
+            }
+            sum.arg() * RADIO_RATE as f32 / TAU
+        };
         self.diagnostics = Diagnostics {
-            cfo: Some(center),
+            cfo: Some(cfo),
             frequency: iq
                 .windows(2)
                 .map(|w| (w[1] * w[0].conj()).arg() * RADIO_RATE as f32 / TAU)
