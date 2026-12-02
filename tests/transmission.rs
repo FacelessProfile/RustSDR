@@ -1,4 +1,74 @@
-use rust_sdr_lab::packet::{self, Assembly, Kind, Message};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use rust_sdr_lab::{
+    modem::{RADIO_RATE, Receiver, modulate},
+    packet::{self, Assembly, Kind, Message},
+    signal::{Channel, Simulation},
+};
+
+fn transfer(message: Message, channel: Channel) {
+    let frames = packet::frames(&message, 7342).unwrap();
+    let mut simulation = Simulation::new(channel, RADIO_RATE);
+    let mut rx = Receiver::new(channel.compensate);
+    let mut assembly = Assembly::default();
+    let mut random = StdRng::seed_from_u64(101);
+    let mut recovered = None;
+    for frame in &frames {
+        let signal = simulation.apply(&modulate(frame));
+        let mut rest = signal.as_slice();
+        while !rest.is_empty() {
+            let (block, tail) = rest.split_at(random.random_range(1..1400).min(rest.len()));
+            for fragment in rx.push(block) {
+                if let Some(message) = assembly.push(fragment) {
+                    assert!(recovered.replace(message).is_none());
+                }
+            }
+            rest = tail;
+        }
+    }
+    let recovered = recovered.unwrap_or_else(|| {
+        panic!(
+            "2-FSK, CFO {}, SRO {}, SNR {}, frame CRC {}/{}, expected {} frames",
+            channel.cfo,
+            channel.sro,
+            channel.snr,
+            rx.crc_ok,
+            rx.crc_bad,
+            frames.len()
+        )
+    });
+    assert_eq!(recovered.kind, message.kind);
+    assert_eq!(recovered.bytes, message.bytes);
+    let estimate = rx.diagnostics.cfo.unwrap();
+    assert!((estimate - channel.cfo).abs() < 3800., "2-FSK: {estimate}");
+}
+
+#[test]
+fn utf8_and_binary_at_frequency_and_clock_limits() {
+    for (cfo, sro) in [(-30_000., 100.), (30_000., -100.), (0., 0.)] {
+        let message = Message {
+            kind: Kind::Text,
+            bytes: "Проверка связи • café 🌍".repeat(4).into_bytes(),
+        };
+        transfer(
+            message,
+            Channel {
+                cfo,
+                sro,
+                snr: 19.,
+                delay: 373,
+                ..Channel::default()
+            },
+        );
+    }
+    let bytes = (0..256).map(|i| (149_u16 * i) as u8).collect();
+    transfer(
+        Message {
+            kind: Kind::File,
+            bytes,
+        },
+        Channel::default(),
+    );
+}
 
 #[test]
 fn packet_loss_duplicate_corruption_and_recovery() {
@@ -41,22 +111,41 @@ fn packet_loss_duplicate_corruption_and_recovery() {
 }
 
 #[test]
-fn fsk_round_trip() {
-    use rust_sdr_lab::modem::{Receiver, modulate};
-
-    let message = Message {
-        kind: Kind::Text,
-        bytes: b"FSK test".to_vec(),
-    };
-    let frame = packet::frames(&message, 1).unwrap()[0];
-    let mut receiver = Receiver::new(true);
-    let mut assembly = Assembly::default();
-    for chunk in modulate(&frame).chunks(317) {
-        for fragment in receiver.push(chunk) {
-            if let Some(received) = assembly.push(fragment) {
-                assert_eq!(received.bytes, message.bytes);
+fn measured_packet_errors_at_several_snr_values() {
+    let bytes: Vec<_> = (0..packet::PAYLOAD).map(|i| (19 * i) as u8).collect();
+    let frame = packet::frames(
+        &Message {
+            kind: Kind::File,
+            bytes,
+        },
+        42,
+    )
+    .unwrap()[0];
+    let wave = modulate(&frame);
+    let mut results = Vec::new();
+    for snr in [19., 12., 6., 0.] {
+        let mut ok = 0;
+        for seed in 0..8 {
+            let cfo = if seed % 2 == 0 { -30_000. } else { 30_000. };
+            let sro = if seed % 4 < 2 { 100. } else { -100. };
+            let settings = Channel {
+                snr,
+                cfo,
+                sro,
+                seed,
+                delay: 17 + 61 * seed as usize,
+                ..Channel::default()
+            };
+            let mut rx = Receiver::new(true);
+            let mut simulation = Simulation::new(settings, RADIO_RATE);
+            for chunk in simulation.apply(&wave).chunks(773) {
+                rx.push(chunk);
             }
+            // One burst per trial, so success requires exactly one CRC-valid frame
+            ok += usize::from(rx.crc_ok == 1);
         }
+        results.push(8 - ok);
     }
-    assert_eq!(receiver.crc_ok, 1);
+    println!("2-FSK packet errors out of 8 at 19/12/6/0 dB: {results:?}");
+    assert_eq!(results[0], 0);
 }
