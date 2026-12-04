@@ -13,7 +13,7 @@ fn transfer(mode: Mode, message: Message, channel: Channel) {
     let mut random = StdRng::seed_from_u64(101);
     let mut recovered = None;
     for frame in &frames {
-        let signal = simulation.apply(&modulate(mode, frame));
+        let signal = simulation.apply(&modulate(mode, frame, mode.rate()));
         let mut rest = signal.as_slice();
         while !rest.is_empty() {
             let (block, tail) = rest.split_at(random.random_range(1..1400).min(rest.len()));
@@ -48,7 +48,7 @@ fn transfer(mode: Mode, message: Message, channel: Channel) {
 
 #[test]
 fn utf8_and_binary_at_frequency_and_clock_limits() {
-    for mode in [Mode::Fsk, Mode::Ook] {
+    for mode in [Mode::Fsk, Mode::Css, Mode::Ook] {
         for (cfo, sro) in [(-30_000., 100.), (30_000., -100.), (0., 0.)] {
             let message = Message {
                 kind: Kind::Text,
@@ -119,6 +119,41 @@ fn packet_loss_duplicate_corruption_and_recovery() {
 }
 
 #[test]
+fn oversampled_css_front_end() {
+    use rust_sdr_lab::modem::{CssDecimator, RADIO_RATE};
+    let message = Message {
+        kind: Kind::Text,
+        bytes: "Проверка 4× CSS".as_bytes().to_vec(),
+    };
+    for cfo in [-30_000., 30_000.] {
+        let mut simulation = Simulation::new(
+            Channel {
+                cfo,
+                snr: 19.,
+                delay: 511,
+                ..Channel::default()
+            },
+            RADIO_RATE,
+        );
+        let mut rx = Receiver::new(Mode::Css, true);
+        let mut filter = CssDecimator::new();
+        let mut assembly = Assembly::default();
+        let mut recovered = None;
+        let mut downsampled = Vec::new();
+        for frame in packet::frames(&message, 9).unwrap() {
+            let tx = modulate(Mode::Css, &frame, RADIO_RATE);
+            for chunk in simulation.apply(&tx).chunks(379) {
+                filter.push(chunk, &mut downsampled);
+                for fragment in rx.push(&downsampled) {
+                    recovered = assembly.push(fragment);
+                }
+            }
+        }
+        assert_eq!(recovered.unwrap().bytes, message.bytes);
+    }
+}
+
+#[test]
 fn measured_packet_errors_at_several_snr_values() {
     let bytes: Vec<_> = (0..packet::PAYLOAD).map(|i| (19 * i) as u8).collect();
     let frame = packet::frames(
@@ -129,8 +164,8 @@ fn measured_packet_errors_at_several_snr_values() {
         42,
     )
     .unwrap()[0];
-    for mode in [Mode::Fsk, Mode::Ook] {
-        let wave = modulate(mode, &frame);
+    for mode in [Mode::Fsk, Mode::Css, Mode::Ook] {
+        let wave = modulate(mode, &frame, mode.rate());
         let mut results = Vec::new();
         for snr in [19., 12., 6., 0.] {
             let mut ok = 0;
