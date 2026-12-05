@@ -2,7 +2,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use rust_sdr_lab::{
     modem::{Mode, Receiver, modulate},
     packet::{self, Assembly, Kind, Message},
-    signal::{Channel, Simulation},
+    signal::{Channel, IqFile, Simulation},
 };
 
 fn transfer(mode: Mode, message: Message, channel: Channel) {
@@ -116,6 +116,38 @@ fn packet_loss_duplicate_corruption_and_recovery() {
         assert!(assembly.push(packet::parse(&frame).unwrap()).is_none());
     }
     assert_eq!(assembly.bad_messages, 1);
+}
+
+#[test]
+fn iq_round_trip_without_hardware() {
+    let path = std::env::temp_dir().join(format!("rust-sdr-test-{}.cf32", std::process::id()));
+    let message = Message {
+        kind: Kind::Text,
+        bytes: b"Portable IQ".to_vec(),
+    };
+    let mode = Mode::Fsk;
+    let samples = modulate(mode, &packet::frames(&message, 1).unwrap()[0], mode.rate());
+    IqFile::create(&path, mode.rate(), 433.92e6)
+        .unwrap()
+        .write(&samples)
+        .unwrap();
+    let mut file = IqFile::open(&path).unwrap();
+    assert_eq!((file.rate, file.center), (mode.rate(), 433.92e6));
+    let mut recovered = None;
+    let mut rx = Receiver::new(mode, true);
+    let mut assembly = Assembly::default();
+    let mut chunk = Vec::new();
+    loop {
+        file.read(&mut chunk).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        for fragment in rx.push(&chunk) {
+            recovered = assembly.push(fragment);
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(recovered.unwrap().bytes, message.bytes);
 }
 
 #[test]

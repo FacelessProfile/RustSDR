@@ -1,7 +1,12 @@
 use num_complex::Complex32;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::StandardNormal;
-use std::f32::consts::TAU;
+use std::{
+    f32::consts::TAU,
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 #[derive(Clone, Copy)]
 pub struct Channel {
@@ -88,5 +93,80 @@ impl Simulation {
         }
         self.position -= input.len() as f64;
         output
+    }
+}
+
+pub struct IqFile {
+    file: File,
+    pub rate: u32,
+    pub center: f64,
+}
+
+impl IqFile {
+    pub fn create(path: &Path, rate: u32, center: f64) -> io::Result<Self> {
+        let mut file = File::create(path)?;
+        file.write_all(b"RSDRIQ01")?;
+        file.write_all(&rate.to_le_bytes())?;
+        file.write_all(&center.to_le_bytes())?;
+        Ok(Self { file, rate, center })
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let mut header = [0; 20];
+        file.read_exact(&mut header)?;
+        let rate = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let center = f64::from_le_bytes(header[12..20].try_into().unwrap());
+        if &header[..8] != b"RSDRIQ01"
+            || rate == 0
+            || !center.is_finite()
+            || !(file.metadata()?.len() - 20).is_multiple_of(8)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid RSDRIQ01 IQ file",
+            ));
+        }
+        Ok(Self { file, rate, center })
+    }
+
+    pub fn write(&mut self, samples: &[Complex32]) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(samples.len() * 8);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.re.to_le_bytes());
+            bytes.extend_from_slice(&sample.im.to_le_bytes());
+        }
+        self.file.write_all(&bytes)
+    }
+
+    pub fn read(&mut self, samples: &mut Vec<Complex32>) -> io::Result<()> {
+        let mut bytes = [0; 8 * 4096];
+        let mut len = 0;
+        while len < bytes.len() {
+            let count = self.file.read(&mut bytes[len..])?;
+            if count == 0 {
+                break;
+            }
+            len += count;
+        }
+        samples.clear();
+        for sample in bytes[..len].chunks(8) {
+            if sample.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated IQ sample",
+                ));
+            }
+            let re = f32::from_le_bytes(sample[..4].try_into().unwrap());
+            let im = f32::from_le_bytes(sample[4..].try_into().unwrap());
+            if !re.is_finite() || !im.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Non-finite IQ sample",
+                ));
+            }
+            samples.push(Complex32::new(re, im));
+        }
+        Ok(())
     }
 }
