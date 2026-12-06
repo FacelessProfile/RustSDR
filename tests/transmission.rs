@@ -1,9 +1,11 @@
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rust_sdr_lab::{
     modem::{Mode, Receiver, modulate},
     packet::{self, Assembly, Kind, Message},
     signal::{Channel, IqFile, Simulation},
 };
+use std::io::Cursor;
 
 fn transfer(mode: Mode, message: Message, channel: Channel) {
     let frames = packet::frames(&message, 7342).unwrap();
@@ -75,6 +77,28 @@ fn utf8_and_binary_at_frequency_and_clock_limits() {
             },
             Channel::default(),
         );
+    }
+}
+
+#[test]
+fn real_png_and_jpeg() {
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(11, 13, |x, y| {
+        Rgb([(x * 19) as u8, (y * 17) as u8, ((x + y) * 11) as u8])
+    }));
+    for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, format).unwrap();
+        let bytes = encoded.into_inner();
+        for mode in [Mode::Fsk, Mode::Css, Mode::Ook] {
+            transfer(
+                mode,
+                Message {
+                    kind: Kind::File,
+                    bytes: bytes.clone(),
+                },
+                Channel::default(),
+            );
+        }
     }
 }
 
