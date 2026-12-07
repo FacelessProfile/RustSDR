@@ -1,11 +1,13 @@
 use eframe::egui;
 use num_complex::Complex32;
 use rust_sdr_lab::{
-    modem::{self, Mode, Receiver},
+    modem::{self, Diagnostics, Mode, Receiver},
     packet::{self, Assembly, Message},
     signal::{Channel, IqFile, Simulation},
 };
+use rustfft::{Fft, FftPlanner};
 use std::{
+    collections::VecDeque,
     io::Cursor,
     path::PathBuf,
     sync::{
@@ -52,6 +54,19 @@ impl DisplayMessage {
     }
 }
 
+pub const FFT_SIZE: usize = 256;
+pub const WATERFALL_HOP: usize = 1024;
+
+pub struct Trace {
+    pub iq: Vec<Complex32>,
+    pub rate: u32,
+    pub center: f64,
+    pub spectrum: Vec<f32>,
+    pub waterfall: VecDeque<Vec<f32>>,
+    pub diagnostics: Diagnostics,
+    pub css_baseband: bool,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Counts {
     pub crc_ok: usize,
@@ -62,7 +77,7 @@ pub struct Counts {
 }
 
 pub enum Event {
-    Counts(Counts),
+    Trace(Box<Trace>, Counts),
     Received(DisplayMessage),
     Input(DisplayMessage, String),
     Path(PathBuf, bool),
@@ -210,7 +225,13 @@ pub struct Pipeline<'a> {
     assembly: Assembly,
     record: Option<IqFile>,
     decimator: Option<modem::CssDecimator>,
+    rate: u32,
+    center: f64,
     last_update: Option<Instant>,
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<Complex32>,
+    recent: Vec<Complex32>,
+    waterfall: VecDeque<Vec<f32>>,
     downsampled: Vec<Complex32>,
     last_received: Option<Message>,
 }
@@ -239,11 +260,17 @@ impl<'a> Pipeline<'a> {
             .transpose()?;
         Ok(Self {
             worker,
+            rate,
+            center,
             record,
             decimator,
             receiver: Receiver::new(worker.mode, compensate),
             assembly: Assembly::default(),
+            fft: FftPlanner::new().plan_fft_forward(FFT_SIZE),
             last_update: None,
+            window: Vec::with_capacity(WATERFALL_HOP),
+            recent: Vec::new(),
+            waterfall: VecDeque::new(),
             downsampled: Vec::new(),
             last_received: None,
         })
@@ -252,6 +279,22 @@ impl<'a> Pipeline<'a> {
     pub fn push(&mut self, samples: &[Complex32]) -> Result<()> {
         if let Some(file) = &mut self.record {
             file.write(samples)?;
+        }
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let count = (WATERFALL_HOP - self.window.len()).min(rest.len());
+            let (block, tail) = rest.split_at(count);
+            self.window.extend_from_slice(block);
+            rest = tail;
+            if self.window.len() == WATERFALL_HOP {
+                let row = self.spectrum(&self.window[..FFT_SIZE]);
+                self.waterfall.push_back(row);
+                if self.waterfall.len() > 72 {
+                    self.waterfall.pop_front();
+                }
+                std::mem::swap(&mut self.recent, &mut self.window);
+                self.window.clear();
+            }
         }
         let baseband = if let Some(filter) = &mut self.decimator {
             filter.push(samples, &mut self.downsampled);
@@ -272,23 +315,60 @@ impl<'a> Pipeline<'a> {
             .is_none_or(|last| last.elapsed() >= Duration::from_millis(70))
         {
             self.last_update = Some(Instant::now());
-            let _ = self.worker.events.try_send(Event::Counts(self.counts()));
+            let _ = self.worker.events.try_send(self.trace());
         }
         Ok(())
     }
 
-    fn counts(&self) -> Counts {
-        Counts {
-            crc_ok: self.receiver.crc_ok,
-            crc_bad: self.receiver.crc_bad,
-            duplicates: self.assembly.duplicates,
-            bad_messages: self.assembly.bad_messages,
-            parts: self.assembly.progress,
+    fn spectrum(&self, samples: &[Complex32]) -> Vec<f32> {
+        let mut data = [Complex32::default(); FFT_SIZE];
+        for (i, &sample) in samples.iter().take(FFT_SIZE).enumerate() {
+            let window = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos();
+            data[i] = sample * window;
         }
+        self.fft.process(&mut data);
+        (0..FFT_SIZE)
+            .map(|i| {
+                20. * (data[(i + FFT_SIZE / 2) % FFT_SIZE].norm() / (FFT_SIZE / 2) as f32)
+                    .max(1e-8)
+                    .log10()
+            })
+            .collect()
+    }
+
+    fn trace(&self) -> Event {
+        let samples = if self.recent.is_empty() {
+            &self.window
+        } else {
+            &self.recent
+        };
+        let energy = |slice: &[Complex32]| slice.iter().map(Complex32::norm_sqr).sum::<f32>();
+        let fft_input = samples
+            .chunks(FFT_SIZE)
+            .max_by(|a, b| energy(a).total_cmp(&energy(b)))
+            .unwrap_or_default();
+        Event::Trace(
+            Box::new(Trace {
+                iq: samples.to_vec(),
+                rate: self.rate,
+                center: self.center,
+                spectrum: self.spectrum(fft_input),
+                waterfall: self.waterfall.clone(),
+                diagnostics: self.receiver.diagnostics.clone(),
+                css_baseband: self.decimator.is_some(),
+            }),
+            Counts {
+                crc_ok: self.receiver.crc_ok,
+                crc_bad: self.receiver.crc_bad,
+                duplicates: self.assembly.duplicates,
+                bad_messages: self.assembly.bad_messages,
+                parts: self.assembly.progress,
+            },
+        )
     }
 
     pub fn finish(&mut self) -> Result<()> {
-        self.worker.events.send(Event::Counts(self.counts()))?;
+        self.worker.events.send(self.trace())?;
         Ok(())
     }
 

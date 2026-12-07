@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 crc32fast = "1.5"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_plot = "0.34"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 num-complex = "0.4"
 rand = "0.9"
