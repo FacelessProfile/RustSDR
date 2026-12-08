@@ -1,10 +1,12 @@
+#[cfg(feature = "hardware")]
+mod hardware;
 mod work;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, VLine};
 use num_complex::Complex32;
 use rust_sdr_lab::{
-    modem::Mode,
+    modem::{Mode, RADIO_RATE},
     packet::{Kind, Message},
     signal::Channel,
 };
@@ -18,7 +20,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use work::{Counts, DisplayMessage, Event, FFT_SIZE, Job, Trace, WATERFALL_HOP, Worker};
+use work::{Counts, DisplayMessage, Event, FFT_SIZE, Job, Radio, Trace, WATERFALL_HOP, Worker};
 
 fn main() -> eframe::Result {
     eframe::run_native(
@@ -51,6 +53,7 @@ enum Tab {
 enum Source {
     Simulation,
     IqFile,
+    Hardware,
 }
 
 struct Running {
@@ -105,6 +108,13 @@ struct Lab {
     received: Option<Preview>,
     iq_path: Option<PathBuf>,
     record: Option<PathBuf>,
+    devices: Vec<String>,
+    rx: usize,
+    tx: usize,
+    center_mhz: f64,
+    bandwidth_khz: f64,
+    rx_gain: f64,
+    armed: bool,
     status: String,
     running: Option<Running>,
     trace: Option<Box<Trace>>,
@@ -128,6 +138,13 @@ impl Lab {
             received: None,
             iq_path: None,
             record: None,
+            devices: Vec::new(),
+            rx: 0,
+            tx: 0,
+            center_mhz: 433.92,
+            bandwidth_khz: 300.,
+            rx_gain: 25.,
+            armed: false,
             status: "Ready".into(),
             running: None,
             trace: None,
@@ -146,10 +163,16 @@ impl Lab {
             self.counts = Counts::default();
             self.progress = (0, 0);
         }
-        let stoppable = matches!(job, Job::Simulate(..) | Job::Playback(_));
+        let stoppable = matches!(
+            job,
+            Job::Simulate(..) | Job::Playback(_) | Job::Receive(..) | Job::Transmit(..)
+        );
         self.status = match &job {
             Job::Simulate(..) => "Running simulation",
             Job::Playback(_) => "Reading IQ file",
+            Job::Receive(..) => "Receiving from PlutoSDR",
+            Job::Transmit(..) => "Starting PlutoSDR TX",
+            Job::Discover => "Searching for PlutoSDR",
             _ => "Waiting for file dialog",
         }
         .into();
@@ -195,6 +218,12 @@ impl Lab {
                 }
                 Event::Path(path, true) => self.record = Some(path),
                 Event::Path(path, false) => self.iq_path = Some(path),
+                #[cfg(feature = "hardware")]
+                Event::Devices(devices) => {
+                    self.devices = devices;
+                    self.rx = 0;
+                    self.tx = 0;
+                }
                 Event::Progress(sent, total) => self.progress = (sent, total),
                 Event::Done(status) => {
                     self.status = status;
@@ -222,18 +251,31 @@ impl Lab {
         })
     }
 
+    fn radio(&self, tx: bool) -> Radio {
+        let index = if tx { self.tx } else { self.rx };
+        Radio {
+            device: self.devices.get(index).cloned().unwrap_or_default(),
+            center: self.center_mhz * 1e6,
+            bandwidth: self.bandwidth_khz * 1000.,
+            gain: self.rx_gain,
+        }
+    }
+
     fn transport(&mut self, ui: &mut egui::Ui) {
         let idle = self.running.is_none();
         ui.add_enabled_ui(idle, |ui| {
+            let previous = (self.source, self.mode, self.repeats);
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("source")
                     .selected_text(match self.source {
                         Source::Simulation => "Simulation",
                         Source::IqFile => "IQ File",
+                        Source::Hardware => "Hardware",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.source, Source::Simulation, "Simulation");
                         ui.selectable_value(&mut self.source, Source::IqFile, "IQ File");
+                        ui.selectable_value(&mut self.source, Source::Hardware, "Hardware");
                     });
                 egui::ComboBox::from_id_salt("mode")
                     .selected_text(self.mode.name())
@@ -250,6 +292,9 @@ impl Lab {
                     );
                 }
             });
+            if previous != (self.source, self.mode, self.repeats) {
+                self.armed = false;
+            }
             if self.mode == Mode::Css {
                 ui.small("Custom CSS packets · separate from LoRa PHY");
             }
@@ -265,6 +310,7 @@ impl Lab {
                         }
                     });
                 }
+                Source::Hardware => self.hardware_controls(ui),
             }
         });
         ui.separator();
@@ -274,22 +320,37 @@ impl Lab {
             } else {
                 !self.text.is_empty()
             };
-            let can_send = self.source == Source::Simulation;
+            let can_send = self.source == Source::Simulation
+                || (self.source == Source::Hardware && self.armed && !self.devices.is_empty());
             if ui
                 .add_enabled(idle && has_payload && can_send, egui::Button::new("Send"))
                 .clicked()
                 && let Some(message) = self.send_message()
             {
-                let job = Job::Simulate(message, self.channel, self.repeats, self.record.take());
+                let job = if self.source == Source::Simulation {
+                    Job::Simulate(message, self.channel, self.repeats, self.record.take())
+                } else {
+                    self.armed = false;
+                    Job::Transmit(self.radio(true), message, self.repeats)
+                };
                 self.start(job, true);
             }
-            if self.source == Source::IqFile
-                && ui
-                    .add_enabled(idle && self.iq_path.is_some(), egui::Button::new("Receive"))
-                    .clicked()
-                && let Some(path) = self.iq_path.clone()
+            let can_receive = match self.source {
+                Source::Simulation => false,
+                Source::IqFile => self.iq_path.is_some(),
+                Source::Hardware => !self.devices.is_empty(),
+            };
+            if ui
+                .add_enabled(idle && can_receive, egui::Button::new("Receive"))
+                .clicked()
             {
-                self.start(Job::Playback(path), true);
+                let job = if self.source == Source::IqFile {
+                    Job::Playback(self.iq_path.clone().unwrap())
+                } else {
+                    Job::Receive(self.radio(false), self.record.take())
+                };
+                self.armed = false;
+                self.start(job, true);
             }
             self.stop_button(ui);
             ui.label(&self.status);
@@ -324,6 +385,58 @@ impl Lab {
         });
     }
 
+    fn hardware_controls(&mut self, ui: &mut egui::Ui) {
+        if !cfg!(feature = "hardware") {
+            ui.label("Enable the backend with cargo run --features hardware.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Find PlutoSDR").clicked() {
+                self.armed = false;
+                self.start(Job::Discover, false);
+            }
+            if !self.devices.is_empty() {
+                device_picker(ui, "RX", &self.devices, &mut self.rx);
+                let old_tx = self.tx;
+                device_picker(ui, "TX", &self.devices, &mut self.tx);
+                if old_tx != self.tx {
+                    self.armed = false;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let center = ui.add(
+                egui::DragValue::new(&mut self.center_mhz)
+                    .speed(0.01)
+                    .prefix("Center ")
+                    .suffix(" MHz"),
+            );
+            let bandwidth = ui.add(
+                egui::DragValue::new(&mut self.bandwidth_khz)
+                    .speed(5.)
+                    .prefix("BW ")
+                    .suffix(" kHz"),
+            );
+            if center.changed() || bandwidth.changed() {
+                self.armed = false;
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.rx_gain)
+                    .prefix("RX gain ")
+                    .suffix(" dB"),
+            );
+            ui.small(format!(
+                "{} kS/s · TX at driver minimum gain",
+                RADIO_RATE / 1000
+            ));
+        });
+        ui.checkbox(
+            &mut self.armed,
+            "Authorize one RF send at the displayed settings",
+        );
+        self.capture_picker(ui);
+    }
+
     fn transceiver(&mut self, ui: &mut egui::Ui) {
         self.transport(ui);
         ui.add_space(8.);
@@ -343,11 +456,9 @@ impl Lab {
         }
         if self.trace.is_some() {
             ui.small(format!(
-                "Packet CRC {} valid / {} failed · {} duplicates · {} message CRC failures",
-                self.counts.crc_ok,
-                self.counts.crc_bad,
-                self.counts.duplicates,
-                self.counts.bad_messages
+                "Packet CRC {} valid / {} failed · {} duplicates · {} message CRC failures · {} RX gaps",
+                self.counts.crc_ok, self.counts.crc_bad, self.counts.duplicates,
+                self.counts.bad_messages, self.counts.gaps
             ));
         }
         ui.add_space(12.);
@@ -487,7 +598,9 @@ impl Lab {
 
     fn analysis(&mut self, ui: &mut egui::Ui) {
         let Some(trace) = &self.trace else {
-            ui.label("Send in Simulation or play an IQ file to inspect the signal.");
+            ui.label(
+                "Send in Simulation or receive from IQ File or Hardware to inspect the signal.",
+            );
             return;
         };
         ui.label(format!(
@@ -650,6 +763,16 @@ fn heat(db: f32) -> Color32 {
         (25. + 221. * x.powi(2)) as u8,
         (44. + 160. * x) as u8,
     )
+}
+
+fn device_picker(ui: &mut egui::Ui, name: &str, devices: &[String], index: &mut usize) {
+    egui::ComboBox::from_id_salt(name)
+        .selected_text(format!("{name} · Pluto {}", *index + 1))
+        .show_ui(ui, |ui| {
+            for (i, device) in devices.iter().enumerate() {
+                ui.selectable_value(index, i, format!("Pluto {} · {device}", i + 1));
+            }
+        });
 }
 
 impl eframe::App for Lab {

@@ -3,6 +3,9 @@ name = "rust-sdr-lab"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+hardware = ["dep:soapysdr"]
+
 [dependencies]
 crc32fast = "1.5"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
@@ -13,3 +16,4 @@ rand = "0.9"
 rand_distr = "0.5"
 rfd = "0.15"
 rustfft = "6.4"
+soapysdr = { version = "0.5", optional = true }

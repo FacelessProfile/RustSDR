@@ -20,9 +20,20 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone)]
+pub struct Radio {
+    pub device: String,
+    pub center: f64,
+    pub bandwidth: f64,
+    pub gain: f64,
+}
+
 pub enum Job {
     Simulate(Message, Channel, u8, Option<PathBuf>),
     Playback(PathBuf),
+    Discover,
+    Receive(Radio, Option<PathBuf>),
+    Transmit(Radio, Message, u8),
     OpenFile,
     ChooseIq(bool),
     Save(Message),
@@ -74,6 +85,7 @@ pub struct Counts {
     pub duplicates: usize,
     pub bad_messages: usize,
     pub parts: (usize, usize),
+    pub gaps: usize,
 }
 
 pub enum Event {
@@ -81,6 +93,8 @@ pub enum Event {
     Received(DisplayMessage),
     Input(DisplayMessage, String),
     Path(PathBuf, bool),
+    #[cfg(feature = "hardware")]
+    Devices(Vec<String>),
     Progress(usize, usize),
     Done(String),
 }
@@ -155,6 +169,11 @@ impl Worker {
                     return Ok("Message saved".into());
                 }
             }
+            Job::Discover => return self.discover(),
+            Job::Receive(radio, record) => return self.receive(radio, record),
+            Job::Transmit(radio, message, repeats) => {
+                return self.transmit(radio, message, repeats);
+            }
             Job::Playback(path) => {
                 let mut file = IqFile::open(&path)?;
                 let mut pipeline = Pipeline::new(self, file.rate, file.center, true, None)?;
@@ -217,6 +236,31 @@ impl Worker {
         }
         Ok("Dialog closed".into())
     }
+
+    #[cfg(not(feature = "hardware"))]
+    fn discover(&self) -> Result<String> {
+        Err(missing_hardware())
+    }
+    #[cfg(not(feature = "hardware"))]
+    fn receive(&self, radio: Radio, record: Option<PathBuf>) -> Result<String> {
+        let _ = (
+            radio.device,
+            radio.center,
+            radio.bandwidth,
+            radio.gain,
+            record,
+        );
+        Err(missing_hardware())
+    }
+    #[cfg(not(feature = "hardware"))]
+    fn transmit(&self, _: Radio, _: Message, _: u8) -> Result<String> {
+        Err(missing_hardware())
+    }
+}
+
+#[cfg(not(feature = "hardware"))]
+fn missing_hardware() -> Box<dyn std::error::Error> {
+    "This build has no SoapySDR backend. Start with cargo run --features hardware.".into()
 }
 
 pub struct Pipeline<'a> {
@@ -234,6 +278,7 @@ pub struct Pipeline<'a> {
     waterfall: VecDeque<Vec<f32>>,
     downsampled: Vec<Complex32>,
     last_received: Option<Message>,
+    pub gaps: usize,
 }
 
 impl<'a> Pipeline<'a> {
@@ -273,6 +318,7 @@ impl<'a> Pipeline<'a> {
             waterfall: VecDeque::new(),
             downsampled: Vec::new(),
             last_received: None,
+            gaps: 0,
         })
     }
 
@@ -320,6 +366,18 @@ impl<'a> Pipeline<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "hardware")]
+    pub fn discontinuity(&mut self) {
+        self.gaps += 1;
+        self.receiver.discontinuity();
+        self.window.clear();
+        self.recent.clear();
+        self.waterfall.clear();
+        if self.decimator.is_some() {
+            self.decimator = Some(modem::CssDecimator::new());
+        }
+    }
+
     fn spectrum(&self, samples: &[Complex32]) -> Vec<f32> {
         let mut data = [Complex32::default(); FFT_SIZE];
         for (i, &sample) in samples.iter().take(FFT_SIZE).enumerate() {
@@ -363,6 +421,7 @@ impl<'a> Pipeline<'a> {
                 duplicates: self.assembly.duplicates,
                 bad_messages: self.assembly.bad_messages,
                 parts: self.assembly.progress,
+                gaps: self.gaps,
             },
         )
     }
