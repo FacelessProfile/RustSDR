@@ -37,6 +37,7 @@ pub enum Job {
     OpenFile,
     ChooseIq(bool),
     Save(Message),
+    ExportFsk(Message),
 }
 
 pub struct DisplayMessage {
@@ -167,6 +168,25 @@ impl Worker {
                 if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
                     std::fs::write(path, message.bytes)?;
                     return Ok("Message saved".into());
+                }
+            }
+            Job::ExportFsk(message) => {
+                let frames = packet::frames(&message, rand::random())?;
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("sx1278-frames.txt")
+                    .save_file()
+                {
+                    use std::io::{BufWriter, Write};
+                    let mut file = BufWriter::new(File::create(path)?);
+                    for frame in frames {
+                        write!(file, "TX ")?;
+                        for byte in frame {
+                            write!(file, "{byte:02x}")?;
+                        }
+                        writeln!(file)?;
+                    }
+                    file.flush()?;
+                    return Ok("SX1278 FSK commands saved".into());
                 }
             }
             Job::Discover => return self.discover(),

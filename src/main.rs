@@ -490,6 +490,17 @@ impl Lab {
                 input.label(name);
                 preview.show(input);
             }
+            if self.mode == Mode::Fsk
+                && input
+                    .add_enabled(
+                        self.running.is_none(),
+                        egui::Button::new("Export SX1278 commands…"),
+                    )
+                    .clicked()
+                && let Some(message) = self.send_message()
+            {
+                self.start(Job::ExportFsk(message), false);
+            }
             output.heading("Received");
             if let Some(message) = &self.received {
                 output.label(
