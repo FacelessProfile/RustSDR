@@ -1,9 +1,10 @@
+#include <Adafruit_ST7789.h>
 #include <RadioLib.h>
 #include <SPI.h>
 #include <cmath>
+#include "image_decode.h"
 
 constexpr int8_t MinPowerDbm = 2;  // SX1278 PA_BOOST
-constexpr size_t FskLength = 64;
 constexpr uint32_t TxTimeoutMs = 1000;
 constexpr uint32_t ArmTimeoutMs = 10000;
 constexpr uint32_t TxIntervalMs = 150;
@@ -21,6 +22,9 @@ State state = State::Idle;
 char line[520];
 size_t used = 0;
 bool discard = false;
+Adafruit_ST7789 lcd(&SPI1, 9, 8, 12);
+ImageFrames image;
+uint16_t pixels[ScreenWidth * ScreenHeight];
 
 void report(int code) {
   if (code == RADIOLIB_ERR_NONE) {
@@ -144,6 +148,7 @@ void command(char* text) {
   } else if (!strcmp(text, "STOP")) {
     armed = false;
     state = State::Idle;
+    image.reset();
     report(radio->standby());
   } else if (state == State::Tx) {
     Serial.println("ERR TX busy");
@@ -158,6 +163,7 @@ void command(char* text) {
     }
     if (configured) radio->standby();
     state = State::Idle;
+    image.reset();
     const int code = configure(useFsk, hz);
     configured = code == RADIOLIB_ERR_NONE;
     fsk = useFsk;
@@ -182,6 +188,20 @@ void command(char* text) {
 
 void setup() {
   Serial.begin(115200);
+  SPI1.setSCK(10);
+  SPI1.setTX(11);
+  SPI1.setRX(NOPIN);
+  pinMode(2, OUTPUT);
+  lcd.init(ScreenHeight, ScreenWidth);
+  lcd.setRotation(1);
+  lcd.fillScreen(ST77XX_BLACK);
+  lcd.setTextSize(2);
+  lcd.setTextColor(ST77XX_WHITE);
+  lcd.setCursor(12, 45);
+  lcd.println("Rust SDR Lab");
+  lcd.setCursor(12, 72);
+  lcd.println("USB: FSK / RX");
+  digitalWrite(2, HIGH);
 }
 
 void loop() {
@@ -235,6 +255,15 @@ void loop() {
         hex[2 * count] = '\0';
         Serial.print("RX ");
         Serial.println(hex);
+      }
+      const auto format = fsk ? image.push(frame) : ImageFormat::None;
+      if (format != ImageFormat::None) {
+        if (decodeImage(format, image.data(), image.size(), pixels)) {
+          lcd.drawRGBBitmap(0, 0, pixels, ScreenWidth, ScreenHeight);
+          Serial.println("IMAGE OK");
+        } else {
+          Serial.println("ERR IMAGE decode or dimensions");
+        }
       }
     } else {
       report(code);
