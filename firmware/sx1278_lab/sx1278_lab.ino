@@ -1,3 +1,18 @@
+/*
+ * RP2040 firmware for the SX1278 bench receiver and display
+ *
+ * Newline-terminated USB commands configure the radio pins and select FSK
+ * for desktop frames or the chip LoRa mode for separate bench tests
+ * The radio loop services a limited amount of serial input per iteration
+ * so it can keep polling the packet-ready interrupt pin
+ * A transmit command requires a fresh arm and consumes it on use
+ *
+ * Receive restarts after reading the radio FIFO so frame handling and
+ * display updates run with the radio already listening again
+ * In FSK mode it forwards fixed-length frames to the image assembler and
+ * updates the ST7789 only after the complete image has decoded
+ */
+
 #include <Adafruit_ST7789.h>
 #include <RadioLib.h>
 #include <SPI.h>

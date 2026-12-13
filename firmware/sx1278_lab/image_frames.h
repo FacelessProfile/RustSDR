@@ -1,3 +1,17 @@
+/*
+ * Image reassembly for the desktop FSK wire format
+ *
+ * The receiver accepts one image at a time into a fixed 10 KiB buffer
+ * A flag per 43-byte fragment lets repeated passes supply missing pieces
+ * without keeping a second copy of the image
+ * A change in message ID, length or checksum starts a new assembly
+ *
+ * The little-endian frame header and frame CRC are checked before copying
+ * payload data and the image CRC is checked after the last missing piece
+ * A successful push returns the format detected in the first fragment
+ * The caller consumes that image before accepting a new message into the buffer
+ */
+
 #pragma once
 
 #include <stddef.h>

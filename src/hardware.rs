@@ -1,3 +1,16 @@
+//! PlutoSDR stream adapter for the optional hardware backend
+//!
+//! SoapySDR supplies one complex float stream at 500 kS/s
+//! The driver settings and actual sample rate are checked before streaming
+//! because modem timing and the capture frequency axes depend on that rate
+//! The receive path signals overflow or corruption as a gap in the IQ stream
+//!
+//! Transmit uses the minimum driver gain and checks the requested repeat
+//! count and airtime before opening the stream
+//! Writes follow the stream transfer size and account for partial writes
+//! A burst counts toward transmit progress once the driver accepts all
+//! its samples
+
 use crate::work::{Event, Pipeline, Radio, Result, Worker};
 use num_complex::Complex32;
 use rust_sdr_lab::{

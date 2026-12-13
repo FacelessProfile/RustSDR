@@ -1,3 +1,16 @@
+//! Hardware-free integration tests for the modem and packet path
+//!
+//! Pass known payloads through modulation, a seeded channel and streaming
+//! reception, then compare the assembled bytes with the input
+//! Irregular IQ block boundaries exercise receiver state across reads
+//! Packet-level cases verify recovery after missing or duplicated fragments
+//! and rejection by both CRC checks
+//!
+//! Separate cases cover IQ file metadata and replay, and CSS reception
+//! after decimation from the radio sample rate
+//! The SNR sweep reports packet errors for a fixed set of seeds and checks
+//! the high-SNR reference point
+
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rust_sdr_lab::{

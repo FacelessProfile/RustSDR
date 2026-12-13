@@ -1,3 +1,19 @@
+//! Background jobs and the common receive pipeline
+//!
+//! File dialogs, payload I/O and radio or simulation work run on a worker
+//! thread so the desktop event loop stays responsive
+//! Simulation, capture replay and the radio backend all feed IQ blocks
+//! to the same pipeline for recording, spectral analysis and packet recovery
+//!
+//! Capture files and Hann-window spectrum rows use the input sample rate
+//! Only the demodulator branch decimates oversampled CSS
+//! A radio gap clears sample-based state while keeping assembled fragments
+//! from earlier valid frames available for later repeats
+//!
+//! The event queue can skip intermediate traces and transmit progress updates
+//! when the UI falls behind
+//! Completed messages and job results use the normal blocking event path
+
 use eframe::egui;
 use num_complex::Complex32;
 use rust_sdr_lab::{

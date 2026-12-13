@@ -2,9 +2,9 @@
 
 **English** · [Русский](README.ru.md)
 
-Rust SDR Lab is a Rust application for simulating digital radio links and analyzing signals. Send text, an image, or another file through a simulated radio channel and check whether the receiver recovers the original bytes. The plots show the signal at the receiver input and at several stages of demodulation.
+Rust SDR Lab simulates digital radio links and plots the signals a receiver uses to recover data. The application is written in Rust. You can send text, an image, or another file through the channel model and compare the received bytes with the original.
 
-The application supports continuous-phase 2-FSK, OOK, and a custom CSS waveform with SF7 and a 125 kHz bandwidth. The simulator runs without radio hardware. You can save complex I/Q samples and replay the recording in the same application. An optional build enables transmission and reception through PlutoSDR. The repository also includes firmware for an RP2040 board with an SX1278 radio and an ST7789 display.
+The application supports continuous-phase 2-FSK, OOK, and a custom CSS waveform with SF7 and a 125 kHz bandwidth. The simulator runs without radio hardware. You can save complex I/Q samples and replay the recording in the same application. Build with `--features hardware` to transmit and receive through PlutoSDR. The repository also includes firmware for an RP2040 board with an SX1278 radio and an ST7789 display.
 
 ## First experiment without hardware
 
@@ -16,21 +16,27 @@ Run the application from the project directory.
 cargo run --release --locked
 ```
 
-1. On the **Transceiver** tab, select **Simulation** as the source and **2-FSK** as the modulation.
-2. Enter a message in **Text** mode or select a file with **Open file…**. The application accepts payloads from 1 byte to 256 KiB and previews PNG and JPEG images.
-3. Click **Send**.
-4. Wait for **received bytes match**. The receiver has recovered the original bytes. The result appears under **Received**, where you can save a received file with **Save as…**.
-5. Open **Signal Analysis** to view the I and Q samples, spectrum, spectrogram, and symbol boundaries.
+1. On the **Transceiver** tab, select **Simulation** as the source.
+2. Select **2-FSK** as the modulation.
+3. Prepare the input.
+   - To send text, select **Text**. Enter the message.
+   - To send a file, click **Open file…**. Select the file in the dialog.
+4. Click **Send**.
+5. Wait for the status to show **received bytes match**.
+6. If you want to save the received file, click **Save as…** in **Received**. Select the destination in the dialog.
+7. Open **Signal Analysis** to see the I and Q samples, spectrum, spectrogram, and symbol boundaries.
+
+The application accepts messages and files from 1 byte to 256 KiB. It shows previews of PNG and JPEG images.
 
 ![Result of a 2-FSK text transmission in the simulator](docs/screenshots/simulation-transceiver.png)
 
 In this run, the transmitter sent the same frame twice with a 31-byte message. Both frames passed the CRC check. The reassembler counted the second copy as a duplicate and delivered the message once.
 
-## What the project implements
+## How reception works
 
 Text and files share a common frame format. The transmitter splits each message into fragments, and the receiver reassembles them by index. Repeating a transmission gives the receiver another chance to pick up frames it missed on the first pass. CRC32 checks detect corruption in individual frames and in the full message.
 
-Three modulation schemes use this frame format. The streaming demodulator keeps its state across sample blocks and finds frame boundaries from the preamble. The simulator sets noise and oscillator offsets. The receiver estimates signal parameters from the samples and the known frame structure.
+The demodulator keeps its state across sample blocks and finds the start of each frame from the preamble. You can vary the noise and oscillator offsets in the simulator. The receiver estimates signal parameters from the samples and preamble.
 
 The simulator, IQ file playback, and PlutoSDR feed the same receive pipeline. It computes the spectrum, passes samples to the demodulator, and forwards validated frames to the reassembler. Signal processing and I/O run on a background thread. The interface displays transmission progress, received fragments, CRC failures, duplicates, and gaps in the hardware stream.
 
@@ -84,9 +90,9 @@ In this example, the first received CSS symbol is zero. After carrier offset cor
 
 ## Channel model and simulation results
 
-On the **Simulation** tab, you can set the signal-to-noise ratio (SNR) relative to an active symbol's power, CFO in hertz, sample rate offset (SRO) in parts per million (ppm), initial delay in samples, amplitude, and phase. The simulator adds independent Gaussian noise to I and Q. It models CFO by rotating the complex signal and SRO by linearly interpolating at fractional sample positions.
+The **Simulation** tab has settings for noise, frequency and timing offsets, amplitude, and phase. The signal-to-noise ratio (SNR) is relative to the power of an active symbol. The carrier frequency offset is in hertz. The sample rate offset (SRO) is in parts per million (ppm), and the initial delay is in samples. The simulator adds independent Gaussian noise to I and Q. It models CFO by rotating the complex signal and SRO by linearly interpolating at fractional sample positions.
 
-The screenshots use the **Oscillator mismatch** preset with 19 dB SNR, +12.5 kHz CFO, +80 ppm SRO, and **Seed** 42. For comparisons, keep the same message and seed and vary one setting at a time. For example, clear **Apply FSK/CSS CFO compensation** and compare the number of frames that pass the CRC check at the same carrier offset.
+The screenshots use the **Oscillator mismatch** preset with 19 dB SNR, +12.5 kHz CFO, +80 ppm SRO, and **Seed** 42. For comparisons, use the same message and seed. Change one setting at a time. For example, clear **Apply FSK/CSS CFO compensation**. At the same carrier offset, compare the number of frames that pass the CRC check.
 
 ```sh
 cargo test --release --locked
@@ -103,35 +109,69 @@ The SNR sweep runs eight single-frame trials per modulation and SNR setting. The
 | CSS | 0 | 0 | 0 | 1 |
 | OOK | 0 | 0 | 0 | 8 |
 
-These results come from a channel model with additive white Gaussian noise. The interface calculates packet error rate (PER) over all transmitted frames. It reports whether the recovered message matches the original separately because the receiver can assemble a message from fragments received on different passes.
+The simulated channel adds white Gaussian noise. The interface calculates packet error rate (PER) over all transmitted frames. It reports whether the recovered message matches the original separately because the receiver can assemble a message from fragments received on different passes.
 
 ## Data formats and IQ playback
 
 A frame is 64 bytes long. Its 17-byte header contains the type, message ID, fragment index and count, total length, and message CRC32. The header is followed by 43 payload bytes and a 4-byte frame CRC32. If the final fragment is shorter, the remainder is zero-padded. Multibyte fields are little-endian. Bits within each byte are sent most significant first.
 
-An IQ file starts with a 20-byte header. The first eight bytes contain the `RSDRIQ01` signature, the next four contain the sample rate (`u32`, Hz), and the last eight contain the center frequency (`f64`, Hz). I and Q pairs (`f32`) follow the header. Numeric fields and samples are little-endian. Hardware recordings store the samples that arrive and omit the positions of stream gaps.
+An IQ file starts with a 20-byte header. The header contains the eight-byte `RSDRIQ01` signature, the sample rate (`u32`, Hz), and the center frequency (`f64`, Hz). I and Q pairs (`f32`) follow the header. Numeric fields and samples are little-endian. Hardware recordings store the samples that arrive and omit the positions of stream gaps.
 
-To replay a recording, follow these steps on the **Transceiver** tab.
+### Record simulated IQ
 
-1. With **Simulation** selected, click **Record next RX IQ…** and choose where to save the recording.
-2. Click **Send** and wait for the run to finish.
-3. Switch the source to **IQ File** and open the recording with **Open IQ…**.
-4. Select the same modulation used to make the recording.
-5. Click **Receive**. The message appears under **Received**, and the plots appear on the **Signal Analysis** tab.
+On the **Transceiver** tab, use a message and modulation from the first experiment.
+
+1. Select **Simulation** as the source.
+2. Click **Record next RX IQ…**.
+3. Select the destination in the dialog.
+4. Click **Send**.
+5. Wait for **Simulation complete**.
+
+### Replay an IQ recording
+
+1. On the **Transceiver** tab, select **IQ File** as the source.
+2. Click **Open IQ…**.
+3. Select the recording in the dialog.
+4. Select the modulation used to make the recording.
+5. Click **Receive**.
+6. Wait for **Reached end of IQ file**.
+7. If the recording contains a complete message, check it under **Received**.
+
+The **Signal Analysis** tab shows the plots for the recording.
 
 ## PlutoSDR and SX1278
 
 ### PlutoSDR
 
+[![Analog Devices photo of the ADALM-PLUTO with antennas and a USB cable](https://wiki.analog.com/_media/university/tools/pluto/marketing/adalm-pluto-photo.jpg?w=300&tok=3c7888)](https://wiki.analog.com/university/tools/pluto/marketing) [![Analog Devices close-up of the PlutoSDR USB connectors](https://wiki.analog.com/_media/university/tools/pluto/hacking/button_side_plutosdr.png.jpg?w=450&tok=b9eceb)](https://wiki.analog.com/university/tools/pluto/hacking/hardware#connectors)
+
+Connect the computer to **USB OTG** with a USB data cable. The separate USB power port supplies auxiliary power. For reception, connect the antenna or receive feed to **SMA Rx**. **SMA Tx** is the RF output. [Analog Devices connector guide and device reference](https://developer.analog.com/docs/system-level/tools/pluto/users/intro/)
+
 A hardware-enabled build requires SoapySDR 0.8 with development headers and the SoapyPlutoSDR driver. [Driver repository](https://github.com/pothosware/SoapyPlutoSDR)
+
+Run the application from the project directory.
 
 ```sh
 cargo run --release --locked --features hardware
 ```
 
-1. Connect the PlutoSDR, select **Hardware** on the **Transceiver** tab, and click **Find PlutoSDR**.
-2. Choose the **RX** device and set **Center**, **BW**, and **RX gain**. The application uses a fixed sample rate of 500 kS/s.
-3. Click **Receive**. Click **Stop** to end reception.
+To receive with PlutoSDR, use the **Transceiver** tab. The sample rate is 500 kS/s.
+
+1. Connect the PlutoSDR.
+2. Select **Hardware** as the source.
+3. Click **Find PlutoSDR**.
+4. Wait for the **RX** device list to appear.
+5. Select the PlutoSDR in the **RX** device list.
+6. Select the modulation used by the transmitter.
+7. Set the center frequency in **Center** (MHz).
+8. Set the bandwidth in **BW** (kHz).
+9. Set the receiver gain in **RX gain** (dB).
+10. Click **Receive**.
+11. Open **Signal Analysis**.
+12. Check that the **Recent I/Q** plot shows samples.
+13. When you want to stop reception, return to **Transceiver**.
+14. Click **Stop**.
+15. Check for **RX stream closed**.
 
 The application transmits through the selected **TX** device. **Authorize one RF send at the displayed settings** applies to a single send. The application uses the driver's minimum gain and limits each send to three passes and ten seconds of signal. The transmission status confirms that samples were written to the SDR stream. Check the receiver to confirm delivery.
 
@@ -143,20 +183,34 @@ To build the firmware, install Arduino CLI, the Arduino-Pico core, and the libra
 arduino-cli compile --fqbn rp2040:rp2040:generic firmware/sx1278_lab
 ```
 
-For the onboard Ra-02 on a 01Space RP2040-1.14LCD board, use `PINS 18 16 19 14 7 15` if it matches the board schematic. For a separate module, specify the SPI0 and radio pin assignments with `PINS sck miso mosi nss reset dio0`. The firmware reads newline-terminated commands over USB at 115200 baud. [01Space schematic](https://raw.githubusercontent.com/01Space/RP2040-1.14LCD/main/image/RP2040-LORA%20%281%29.jpg) · [Ra-02 pinout](https://make.net.za/wp-content/datasheets/Ai%20Thinker%20Ra-02%20Datasheet%20v1%20-%20English.pdf)
+[![Official 01Space pin map showing the SX1278 and ST7789 GPIO assignments](https://raw.githubusercontent.com/01Space/RP2040-1.14LCD/dc30420ff767883d13205f41fafb6e8f1c6ca887/image/RP2040-LORA%20%281%29.jpg)](https://github.com/01Space/RP2040-1.14LCD/blob/dc30420ff767883d13205f41fafb6e8f1c6ca887/image/RP2040-LORA%20%281%29.jpg)
+
+Use the SX127x labels on the 01Space pin map. The radio uses SPI0. The display uses SPI1 with fixed GPIO assignments in the firmware. For a separate module, see the pad diagram in the [Ai-Thinker Ra-02 datasheet](https://aithinker-static.oss-cn-shenzhen.aliyuncs.com/docs/Public%20Document%20Center/LoRa/lora/Specification/Ra-02_V1.1%20Specification-20171219.pdf#page=1).
+
+The firmware reads newline-terminated commands over USB at 115200 baud. In `PINS sck miso mosi nss reset dio0`, the numbers refer to RP2040 GPIOs.
+
+- If the board matches the pin map, enter `PINS 18 16 19 14 7 15` for the onboard Ra-02.
+- For a separate Ra-02, use 3.3 V and connect the module ground to the RP2040 ground. Enter the GPIO numbers that match the actual wiring.
+- Check for `OK pins` before you configure the radio.
+
+#### USB command reference
 
 - `FSK <frequency in Hz>` selects the application's frame settings. The data rate is 15,625 bit/s, the deviation is ±12.5 kHz, and the frame body is 64 bytes. The firmware configures a 64-bit preamble, sync word `D3 91 67 B2`, and NRZ encoding, with the radio's built-in CRC disabled. The protocol checks the frame and message with CRC32.
 - `RX` starts reception, and `STOP` puts the radio in standby. Received frames can appear as hexadecimal text in the USB console. In FSK mode, the firmware skips the log entry if the entire line will not fit in the USB buffer.
-- **Export SX1278 commands…** saves the FSK frames as `TX <hex>` commands. To issue a `TX` command, stop reception and enter `ARM` first. The authorization is valid for one command and expires after ten seconds.
+- **Export SX1278 commands…** saves the FSK frames as `TX <hex>` commands. If reception is active, enter `STOP`. Enter `ARM` before `TX <hex>`. The authorization is valid for one command and expires after ten seconds.
 - The firmware reassembles an incoming image of up to 10 KiB and checks its CRC. It then decodes a non-interlaced PNG or baseline JPEG into the RGB565 framebuffer. The image must fit within 240 × 135 pixels. The firmware displays it at its original size after a successful decode.
-- `LORA <frequency in Hz>` switches the SX1278 to its own LoRa mode with SF7, 125 kHz bandwidth, a 4/5 code rate, and sync word `0x12`. This mode is intended for future comparisons with LoRa captures.
+- `LORA <frequency in Hz>` switches the SX1278 to its own LoRa mode with SF7, 125 kHz bandwidth, a 4/5 code rate, and sync word `0x12`. This mode provides a reference for comparison with LoRa captures.
+
+### FSK bench setup
+
+For planned bench tests, connect both devices to the computer over USB. Connect suitable antennas to the selected PlutoSDR SMA port and the Ra-02 antenna port. Use the same center frequency and FSK mode on both radios.
 
 ## Stack and source code
 
 | Area | Libraries and responsibilities | Source |
 | --- | --- | --- |
-| Application | Rust 2024 edition. `eframe` 0.33 with Glow renders the interface, `egui_plot` 0.34 draws the plots, and `rfd` 0.15 opens native file dialogs. | [src/main.rs](src/main.rs) |
-| Modem and IQ processing | `num-complex` 0.4 provides `Complex32` samples, and `rustfft` 6.4 computes FFTs. The project implements modulation, preamble detection, and symbol recovery. | [src/modem.rs](src/modem.rs), [src/work.rs](src/work.rs) |
+| Application | Rust 2024 edition. `eframe` 0.33 with Glow renders the interface, `egui_plot` 0.34 draws the plots, and `rfd` 0.15 opens native file dialogs. | [src/app/](src/app/) |
+| Modem and IQ processing | `num-complex` 0.4 provides `Complex32` samples, and `rustfft` 6.4 computes FFTs. The modem generates the waveform, detects the preamble, and recovers symbols. | [src/modem.rs](src/modem.rs), [src/work.rs](src/work.rs) |
 | Channel model and recording | `rand` 0.9 and `rand_distr` 0.5 generate reproducible random phase and Gaussian noise. This module also reads and writes IQ files. | [src/signal.rs](src/signal.rs) |
 | Frames and images | `crc32fast` 1.5 calculates CRC32, and `image` 0.25 decodes PNG and JPEG for previews. | [src/packet.rs](src/packet.rs), [src/work.rs](src/work.rs) |
 | PlutoSDR streaming | `soapysdr` 0.5 uses SoapySDR and SoapyPlutoSDR to discover and configure the radio and stream CF32 samples. This support is enabled with `--features hardware`. | [src/hardware.rs](src/hardware.rs) |

@@ -1,3 +1,21 @@
+//! Streaming baseband modems for the lab packet format
+//!
+//! 2-FSK keeps the transmit phase continuous and detects tones from filtered
+//! phase differences between adjacent samples
+//! OOK uses symbol energy since the phase of a carrier does not encode the bit
+//! Both modes use a known preamble to acquire timing and set their thresholds
+//!
+//! The lab CSS waveform uses 128-sample symbols at 125 kS/s
+//! Opposite chirp slopes separate timing error from carrier offset
+//! Periodic pilots give the detector a fresh reference for the dechirped FFT
+//! A low-pass decimator converts 500 kS/s radio IQ to the CSS baseband rate
+//!
+//! Feed consecutive IQ blocks at the baseband rate for the selected mode
+//! Signal any missing samples before pushing the next block so acquisition
+//! can start again with a fresh window
+//! The receiver emits fragments that pass the frame CRC and keeps traces
+//! for inspection
+
 use crate::packet::{self, FRAME, Fragment};
 use num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};

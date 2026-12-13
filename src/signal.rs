@@ -1,3 +1,17 @@
+//! Seeded IQ channel simulation and capture file I/O
+//!
+//! The channel applies delay, gain, oscillator offset and complex Gaussian noise
+//! SNR is referenced to the amplitude of an active symbol so idle intervals
+//! do not change the noise level
+//! Linear interpolation models sampling clock error and the simulator carries
+//! fractional position, carrier phase and random state between bursts
+//!
+//! RSDRIQ01 stores sample rate and center frequency in hertz followed by
+//! interleaved little-endian float32 I and Q samples
+//! Captures keep the original sampling rate so replay can use the same receive
+//! path and frequency scale as the original source
+//! The reader checks the header and rejects incomplete or non-finite samples
+
 use num_complex::Complex32;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::StandardNormal;

@@ -1,3 +1,16 @@
+//! Fixed-length wire frames and message reassembly
+//!
+//! A 64-byte frame matches the SX1278 fixed-length FSK setup and gives
+//! all three modems the same payload size to encode
+//! The little-endian header gives each fragment a position and identifies
+//! its message so repeated passes can fill gaps in any order
+//! Unused bytes in the last payload are zero-filled on transmit
+//!
+//! A frame CRC rejects damaged fragments before they enter the assembler
+//! A second CRC checks the complete byte sequence before it is returned
+//! Incomplete and recently completed messages are tracked in bounded
+//! queues so retries and duplicates do not grow receiver state indefinitely
+
 use std::collections::VecDeque;
 
 pub const PAYLOAD: usize = 43;

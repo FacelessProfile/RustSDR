@@ -1,3 +1,17 @@
+/*
+ * PNGdec and JPEGDEC adapters for the RP2040 display
+ *
+ * Decoder callbacks write PNG rows and JPEG blocks directly into the
+ * caller-owned RGB565 buffer to avoid allocating a second framebuffer
+ * Images are centered on a cleared background at their original size
+ * The decoder accepts non-interlaced PNG and baseline JPEG that fit the screen
+ *
+ * Callbacks verify their output bounds before writing
+ * A decode succeeds only if the library reports success and the pixel
+ * count matches the declared image dimensions
+ * The firmware calls the shared decoder instances one image at a time
+ */
+
 #include "image_decode.h"
 
 #include <JPEGDEC.h>
